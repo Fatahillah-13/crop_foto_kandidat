@@ -21,6 +21,7 @@ Penggunaan (batch folder):
 """
 
 import cv2
+import io
 import numpy as np
 from PIL import Image, ImageOps
 import argparse
@@ -34,7 +35,60 @@ import os
 DEFAULT_TOP_PADDING   = 120    # piksel di atas kepala
 DEFAULT_BOTTOM_EXTRA  = 1.2    # rasio tinggi wajah — jarak chin → batas bawah saku
 DEFAULT_CROP_WIDTH    = None   # None = lebar crop = 2.2x lebar wajah (auto)
+DEFAULT_MAX_FILE_MB   = 0.78   # batas ukuran file output (MB), None = tidak dibatasi
 FACE_CASCADE_PATH     = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+
+
+def save_compressed(
+    img: Image.Image,
+    path: str,
+    max_file_mb: float = DEFAULT_MAX_FILE_MB,
+    quality_start: int = 95,
+):
+    """
+    Simpan gambar dengan kompresi adaptif agar ukuran file ≤ max_file_mb MB.
+    Strategi:
+      1. Turunkan quality JPEG dari quality_start → 50 (langkah -5)
+      2. Jika masih besar, resize gambar secara proporsional lalu simpan quality=75
+    Untuk format non-JPEG (PNG, BMP, dll): simpan langsung tanpa kompresi quality.
+    """
+    ext = os.path.splitext(path)[1].lower()
+    supports_quality = ext in {".jpg", ".jpeg", ".webp"}
+
+    if max_file_mb is None or not supports_quality:
+        # Format tanpa parameter quality — simpan langsung
+        save_kwargs = {"quality": quality_start} if supports_quality else {}
+        img.save(path, **save_kwargs)
+        size_kb = os.path.getsize(path) / 1024
+        print(f"[INFO] Ukuran file: {size_kb:.1f} KB")
+        return
+
+    max_bytes = int(max_file_mb * 1024 * 1024)
+    fmt = "JPEG"
+
+    # ── Tahap 1: turunkan quality ────────────────────────────────────────
+    for quality in range(quality_start, 45, -5):
+        buf = io.BytesIO()
+        img.save(buf, format=fmt, quality=quality)
+        size = buf.tell()
+        if size <= max_bytes:
+            with open(path, "wb") as f:
+                f.write(buf.getvalue())
+            print(f"[INFO] Ukuran file: {size/1024:.1f} KB (quality={quality})")
+            return
+
+    # ── Tahap 2: resize proporsional ─────────────────────────────────────
+    scale = (max_bytes / size) ** 0.5
+    new_w = max(1, int(img.width * scale))
+    new_h = max(1, int(img.height * scale))
+    img_resized = img.resize((new_w, new_h), Image.LANCZOS)
+
+    buf = io.BytesIO()
+    img_resized.save(buf, format=fmt, quality=75)
+    with open(path, "wb") as f:
+        f.write(buf.getvalue())
+    size = buf.tell()
+    print(f"[INFO] Ukuran file: {size/1024:.1f} KB (resized {new_w}x{new_h}, quality=75)")
 
 
 def load_image_correct_orientation(path: str):
@@ -139,10 +193,11 @@ def crop_and_save(
     top_padding: int = DEFAULT_TOP_PADDING,
     bottom_extra_ratio: float = DEFAULT_BOTTOM_EXTRA,
     crop_width: int | None = DEFAULT_CROP_WIDTH,
+    max_file_mb: float | None = DEFAULT_MAX_FILE_MB,
     debug: bool = False,
 ):
     """
-    Fungsi utama: load → deteksi wajah → crop → simpan.
+    Fungsi utama: load → deteksi wajah → crop → kompres → simpan.
     Return path file output.
     """
     # ── Load ─────────────────────────────────────────────────────────────
@@ -176,12 +231,12 @@ def crop_and_save(
     # ── Crop ─────────────────────────────────────────────────────────────
     cropped = pil.crop((left, top, right, bottom))
 
-    # ── Simpan ───────────────────────────────────────────────────────────
+    # ── Simpan + Kompres ─────────────────────────────────────────────────
     if output_path is None:
         base, ext = os.path.splitext(input_path)
         output_path = f"{base}{ext}"
 
-    cropped.save(output_path, quality=95)
+    save_compressed(cropped, output_path, max_file_mb=max_file_mb)
     print(f"[OK]   Hasil disimpan: {output_path}")
 
     # ── Debug : simpan gambar anotasi ────────────────────────────────────
@@ -213,6 +268,7 @@ def batch_crop(
     top_padding: int = DEFAULT_TOP_PADDING,
     bottom_extra_ratio: float = DEFAULT_BOTTOM_EXTRA,
     crop_width: int | None = DEFAULT_CROP_WIDTH,
+    max_file_mb: float | None = DEFAULT_MAX_FILE_MB,
     debug: bool = False,
 ):
     """
@@ -250,6 +306,11 @@ def batch_crop(
         input_path = os.path.join(input_dir, fname)
         base, ext = os.path.splitext(fname)
         output_path = os.path.join(output_dir, f"{base}{ext}")
+        
+        # input_path = os.path.join(input_dir, fname)
+        # ext = os.path.splitext(fname)[1]
+        # output_filename = f"DSC_{i+200:05d}{ext}"  # Dimulai dari DSC_00201
+        # output_path = os.path.join(output_dir, output_filename)
 
         print(f"[{i}/{total}] {fname}")
         try:
@@ -259,6 +320,7 @@ def batch_crop(
                 top_padding=top_padding,
                 bottom_extra_ratio=bottom_extra_ratio,
                 crop_width=crop_width,
+                max_file_mb=max_file_mb,
                 debug=debug,
             )
             sukses += 1
@@ -288,7 +350,7 @@ def main():
     parser.add_argument(
         "input",
         nargs="?",
-        default="D:\\sistem\\crop_foto_kandidat\\kandidat",
+        default="D:\\Coding\\crop_foto_kandidat\\kandidat",
         help="Path file gambar ATAU folder (default: folder kandidat)",
     )
     parser.add_argument(
@@ -324,11 +386,19 @@ def main():
         ),
     )
     parser.add_argument(
+        "--max-size",
+        type=float,
+        default=DEFAULT_MAX_FILE_MB,
+        metavar="MB",
+        help=f"Batas ukuran file output dalam MB (default: {DEFAULT_MAX_FILE_MB} MB / ~800 KB). 0 = tidak dibatasi.",
+    )
+    parser.add_argument(
         "--debug",
         action="store_true",
         help="Simpan gambar anotasi (kotak wajah + area crop)",
     )
     args = parser.parse_args()
+    max_mb = args.max_size if args.max_size > 0 else None
 
     if os.path.isdir(args.input):
         # ── Mode batch folder ─────────────────────────────────────────────
@@ -338,6 +408,7 @@ def main():
             top_padding=args.padding,
             bottom_extra_ratio=args.bottom_ratio,
             crop_width=args.width,
+            max_file_mb=max_mb,
             debug=args.debug,
         )
     else:
@@ -348,6 +419,7 @@ def main():
             top_padding=args.padding,
             bottom_extra_ratio=args.bottom_ratio,
             crop_width=args.width,
+            max_file_mb=max_mb,
             debug=args.debug,
         )
 
